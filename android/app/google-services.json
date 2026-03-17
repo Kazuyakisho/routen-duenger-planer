@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "609419898885",
+    "project_id": "duenger-planer-2026",
+    "storage_bucket": "duenger-planer-2026.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:609419898885:android:65cffaa50deff195302c6c",
+        "android_client_info": {
+          "package_name": "com.duengerplaner.duenger_planer"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA2-jtkTbAMSg4xNFBHA24k2WR8FOsxEN4"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
