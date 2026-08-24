@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../main.dart' show firebaseAvailable;
 import '../models/customer.dart';
@@ -187,7 +189,7 @@ class PlanNotifier extends StateNotifier<AsyncValue<Plan?>> {
     // Dann Firestore
     if (firebaseAvailable) {
       try {
-        final plans = await _ref.read(firestoreServiceProvider).plansStream().first;
+        final plans = await _ref.read(firestoreServiceProvider).getPlans();
         if (mounted) {
           final plan = plans.isNotEmpty ? plans.first : null;
           state = AsyncValue.data(plan);
@@ -299,9 +301,26 @@ class PlanNotifier extends StateNotifier<AsyncValue<Plan?>> {
 }
 
 // ─── Plan History ───
+final _isDesktop = defaultTargetPlatform == TargetPlatform.windows ||
+    defaultTargetPlatform == TargetPlatform.linux ||
+    defaultTargetPlatform == TargetPlatform.macOS;
+
 final planHistoryProvider = StreamProvider<List<Plan>>((ref) {
   if (!firebaseAvailable) return Stream.value([]);
   final fs = ref.watch(firestoreServiceProvider);
+  // Firestore snapshots crash on Desktop — use Future-based polling instead
+  if (_isDesktop) {
+    final controller = StreamController<List<Plan>>();
+    () async {
+      try {
+        controller.add(await fs.getPlans());
+      } catch (_) {
+        controller.add([]);
+      }
+    }();
+    ref.onDispose(controller.close);
+    return controller.stream;
+  }
   return fs.plansStream();
 });
 

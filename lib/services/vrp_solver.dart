@@ -1,3 +1,4 @@
+import 'dart:math';
 import '../models/customer.dart';
 import '../models/plan.dart';
 import '../models/app_settings.dart';
@@ -21,8 +22,13 @@ class VrpResult {
   });
 }
 
-/// Solve CVRP using Clarke-Wright Savings + 2-opt + Inter-tour optimization
+/// Solve CVRP using Geo-Clustering + Clarke-Wright Savings + 2-opt + Inter-tour optimization
 class VrpSolver {
+  static const _osrmChunk = 99;
+
+  /// Yield to event loop so UI can repaint
+  static Future<void> _yield() => Future.delayed(Duration.zero);
+
   static Future<VrpResult> solve({
     required List<Customer> customers,
     required AppSettings settings,
@@ -35,66 +41,137 @@ class VrpSolver {
     final depotLat = settings.depotLat;
     final depotLon = settings.depotLon;
     final capacity = settings.truckCapacityKg;
-    const avgSpeed = 60.0; // km/h – Fallback fuer Haversine-Schaetzung
+    const avgSpeed = 60.0;
     final double maxDriveMin = settings.maxDriveMinutes.toDouble();
     final maxDistKm = maxDriveMin / 60.0 * avgSpeed;
 
-    // Build point arrays: index 0 = depot, 1..N = customers
-    final lats = <double>[depotLat, ...customers.map((c) => c.lat)];
-    final lons = <double>[depotLon, ...customers.map((c) => c.lon)];
+    final useCluster = settings.useOSRM && customers.length > _osrmChunk;
 
-    // Compute distance matrix
-    onProgress?.call('Distanzmatrix berechnen...');
-    final matrixResult = await OsrmService.computeDistanceMatrix(
-      lats: lats,
-      lons: lons,
-      useOSRM: settings.useOSRM,
-      onProgress: onProgress,
-    );
-    final dist = matrixResult.distances;
-    final dur = matrixResult.durations; // null if haversine
+    final allSolved = <_SolvedTour>[];
+    var usedOSRM = false;
+    String? fallbackReason;
 
-    // Wenn OSRM Fahrzeiten liefert, brauchen wir kein km-Limit (echte Zeiten sind besser).
-    // Das km-Limit ist nur Fallback fuer Haversine (keine echten Fahrzeiten).
-    final effectiveMaxDistKm = dur != null ? double.infinity : maxDistKm;
+    if (useCluster) {
+      // ─── CLUSTERED MODE ───
+      onProgress?.call('${customers.length} Kunden → Geo-Clustering...');
+      await _yield();
 
-    onProgress?.call('Clarke-Wright Savings...');
-    final routes = _clarkeWright(customers, dist, dur, capacity, effectiveMaxDistKm, maxDriveMin);
+      final clusters = _geoCluster(customers, depotLat, depotLon, _osrmChunk);
+      onProgress?.call('${clusters.length} Cluster: ${clusters.map((c) => c.length).join(", ")} Kunden');
+      await _yield();
 
-    onProgress?.call('2-opt Optimierung...');
-    for (final route in routes) {
-      _twoOpt(route, dist);
+      for (int ci = 0; ci < clusters.length; ci++) {
+        final cluster = clusters[ci];
+        final label = 'Cluster ${ci + 1}/${clusters.length}';
+        final demands = cluster.map((c) => c.demandKg).toList();
+
+        final clusterLats = <double>[depotLat, ...cluster.map((c) => c.lat)];
+        final clusterLons = <double>[depotLon, ...cluster.map((c) => c.lon)];
+
+        onProgress?.call('$label: Distanzmatrix (${clusterLats.length} Punkte)...');
+        final matrixResult = await OsrmService.computeDistanceMatrix(
+          lats: clusterLats,
+          lons: clusterLons,
+          useOSRM: settings.useOSRM,
+          onProgress: (s) => onProgress?.call('$label: $s'),
+        );
+
+        if (matrixResult.usedOSRM) usedOSRM = true;
+        if (matrixResult.fallbackReason != null) fallbackReason = matrixResult.fallbackReason;
+
+        if (ci < clusters.length - 1 && matrixResult.usedOSRM) {
+          await Future.delayed(const Duration(milliseconds: 1200));
+        }
+
+        final effectiveMaxDistKm = maxDistKm;
+        final dist = matrixResult.distances;
+        final dur = matrixResult.durations;
+
+        onProgress?.call('$label: Clarke-Wright...');
+        await _yield();
+        final routes = _clarkeWright(demands, dist, capacity, effectiveMaxDistKm);
+
+        onProgress?.call('$label: 2-opt (${routes.length} Touren)...');
+        for (final route in routes) {
+          _twoOpt(route, dist);
+          await _yield();
+        }
+
+        onProgress?.call('$label: Inter-Tour...');
+        await _yield();
+        _interTourOpt(routes, dist, capacity, demands);
+
+        onProgress?.call('$label: Finaler 2-opt...');
+        for (final route in routes) {
+          _twoOpt(route, dist);
+          await _yield();
+        }
+
+        for (final route in routes) {
+          allSolved.add(_buildSolvedTour(route, cluster, dist, dur, avgSpeed));
+        }
+      }
+    } else {
+      // ─── SINGLE BATCH ───
+      final lats = <double>[depotLat, ...customers.map((c) => c.lat)];
+      final lons = <double>[depotLon, ...customers.map((c) => c.lon)];
+      final demands = customers.map((c) => c.demandKg).toList();
+
+      onProgress?.call('Distanzmatrix berechnen...');
+      final matrixResult = await OsrmService.computeDistanceMatrix(
+        lats: lats,
+        lons: lons,
+        useOSRM: settings.useOSRM,
+        onProgress: onProgress,
+      );
+      usedOSRM = matrixResult.usedOSRM;
+      fallbackReason = matrixResult.fallbackReason;
+
+      final effectiveMaxDistKm = maxDistKm;
+      final dist = matrixResult.distances;
+      final dur = matrixResult.durations;
+
+      onProgress?.call('Clarke-Wright Savings...');
+      await _yield();
+      final routes = _clarkeWright(demands, dist, capacity, effectiveMaxDistKm);
+
+      onProgress?.call('2-opt Optimierung (${routes.length} Touren)...');
+      for (final route in routes) {
+        _twoOpt(route, dist);
+        await _yield();
+      }
+
+      onProgress?.call('Inter-Tour Optimierung...');
+      await _yield();
+      _interTourOpt(routes, dist, capacity, demands);
+
+      onProgress?.call('Finaler 2-opt Pass...');
+      for (final route in routes) {
+        _twoOpt(route, dist);
+        await _yield();
+      }
+
+      for (final route in routes) {
+        allSolved.add(_buildSolvedTour(route, customers, dist, dur, avgSpeed));
+      }
     }
-
-    onProgress?.call('Inter-Tour Optimierung...');
-    _interTourOpt(routes, dist, capacity, customers);
-
-    onProgress?.call('Finaler 2-opt Pass...');
-    for (final route in routes) {
-      _twoOpt(route, dist);
-    }
-
-    // Compute duration for each route
-    final hasDur = dur != null;
-    final routeDurations = <double>[];
-    for (final route in routes) {
-      routeDurations.add(_routeDuration(route, dist, dur, avgSpeed));
-    }
-
-    // Sort routes by duration descending (FFD bin-packing)
-    final indices = List<int>.generate(routes.length, (i) => i);
-    indices.sort((a, b) => routeDurations[b].compareTo(routeDurations[a]));
 
     // FFD bin-packing: assign tours to days by daily time budget
-    final dayDurations = <double>[]; // total duration per day
-    final dayAssignment = List<int>.filled(routes.length, 0); // route index -> day (1-based)
-    for (final ri in indices) {
-      final tourDur = routeDurations[ri];
+    onProgress?.call('Erstelle Tagesplan...');
+    await _yield();
+
+    final sortedIndices = List<int>.generate(allSolved.length, (i) => i);
+    sortedIndices.sort((a, b) => allSolved[b].totalDurationMin.compareTo(allSolved[a].totalDurationMin));
+
+    final dayDurations = <double>[];
+    final dayAssignment = List<int>.filled(allSolved.length, 0);
+    for (final ri in sortedIndices) {
+      final tourDur = allSolved[ri].totalDurationMin;
       int assigned = -1;
       for (int d = 0; d < dayDurations.length; d++) {
         if (dayDurations[d] + tourDur <= maxDriveMin) {
           dayDurations[d] += tourDur;
-          assigned = d + 1; // 1-based
+          assigned = d + 1;
           break;
         }
       }
@@ -107,24 +184,18 @@ class VrpSolver {
 
     // Build Tour objects
     final tourList = <Tour>[];
-    // Track tour index within each day
     final dayTourCount = <int, int>{};
-    int globalTourIdx = 0;
 
-    for (int ri = 0; ri < routes.length; ri++) {
-      final route = routes[ri];
+    for (int ri = 0; ri < allSolved.length; ri++) {
+      final sr = allSolved[ri];
       final day = dayAssignment[ri];
       final tourInDay = dayTourCount[day] ?? 0;
       dayTourCount[day] = tourInDay + 1;
 
       final stops = <TourStop>[];
       double totalLoad = 0;
-      double totalDist = 0;
-      double totalDuration = 0;
-
-      for (int i = 1; i < route.length - 1; i++) {
-        final custIdx = route[i] - 1;
-        final c = customers[custIdx];
+      for (int i = 0; i < sr.customers.length; i++) {
+        final c = sr.customers[i];
         totalLoad += c.demandKg;
         stops.add(TourStop(
           customerId: c.id,
@@ -133,63 +204,82 @@ class VrpSolver {
           lat: c.lat,
           lon: c.lon,
           demandKg: c.demandKg,
-          stopOrder: i,
+          stopOrder: i + 1,
         ));
       }
 
-      for (int i = 0; i < route.length - 1; i++) {
-        totalDist += dist[route[i]][route[i + 1]];
-        if (dur != null) {
-          totalDuration += dur[route[i]][route[i + 1]];
-        }
-      }
-
-      if (!hasDur) {
-        totalDuration = totalDist / avgSpeed * 60.0;
-      }
-
       tourList.add(Tour(
-        id: 'tour_$globalTourIdx',
+        id: 'tour_$ri',
         dayNumber: day,
         tourIndex: tourInDay,
         totalLoadKg: totalLoad,
-        totalDistKm: double.parse(totalDist.toStringAsFixed(1)),
-        totalDurationMin: double.parse(totalDuration.toStringAsFixed(0)),
-        durationIsEstimate: !hasDur,
+        totalDistKm: sr.totalDistKm,
+        totalDurationMin: sr.totalDurationMin,
+        durationIsEstimate: sr.durationIsEstimate,
         stopCount: stops.length,
         utilizationPercent: double.parse(((totalLoad / capacity) * 100).toStringAsFixed(0)),
         stops: stops,
       ));
-
-      globalTourIdx++;
     }
 
-    final dayNumber = dayDurations.length;
+    final dayNumber = dayDurations.isEmpty ? 0 : dayDurations.length;
     final totalDist = tourList.fold<double>(0, (s, t) => s + t.totalDistKm);
     final totalLoad = tourList.fold<double>(0, (s, t) => s + t.totalLoadKg);
+
+    onProgress?.call('Fertig!');
 
     return VrpResult(
       tours: tourList,
       dayCount: dayNumber,
       totalDistKm: double.parse(totalDist.toStringAsFixed(1)),
       totalLoadKg: totalLoad,
-      usedOSRM: matrixResult.usedOSRM,
-      fallbackReason: matrixResult.fallbackReason,
+      usedOSRM: usedOSRM,
+      fallbackReason: fallbackReason,
     );
   }
 
-  /// Clarke-Wright Savings Algorithm
-  static List<List<int>> _clarkeWright(
+  /// Build a _SolvedTour from a route
+  static _SolvedTour _buildSolvedTour(
+    List<int> route,
     List<Customer> customers,
     List<List<double>> dist,
     List<List<double>>? dur,
+    double avgSpeed,
+  ) {
+    final tourCustomers = <Customer>[];
+    for (int i = 1; i < route.length - 1; i++) {
+      tourCustomers.add(customers[route[i] - 1]);
+    }
+
+    double totalDist = 0;
+    double totalDuration = 0;
+    for (int i = 0; i < route.length - 1; i++) {
+      totalDist += dist[route[i]][route[i + 1]];
+      if (dur != null) totalDuration += dur[route[i]][route[i + 1]];
+    }
+    if (dur == null) totalDuration = totalDist / avgSpeed * 60.0;
+
+    return _SolvedTour(
+      customers: tourCustomers,
+      totalDistKm: double.parse(totalDist.toStringAsFixed(1)),
+      totalDurationMin: double.parse(totalDuration.toStringAsFixed(0)),
+      durationIsEstimate: dur == null,
+    );
+  }
+
+  // ═══════════════════════════════════════════════════════════
+  // Algorithms
+  // ═══════════════════════════════════════════════════════════
+
+  /// Clarke-Wright Savings Algorithm
+  static List<List<int>> _clarkeWright(
+    List<double> demands,
+    List<List<double>> dist,
     double capacity,
     double maxDistKm,
-    double maxDriveMin,
   ) {
-    final n = customers.length;
+    final n = demands.length;
 
-    // Compute savings: s(i,j) = dist(0,i) + dist(0,j) - dist(i,j)
     final savings = <_Saving>[];
     for (int i = 1; i <= n; i++) {
       for (int j = i + 1; j <= n; j++) {
@@ -199,9 +289,8 @@ class VrpSolver {
     }
     savings.sort((a, b) => b.saving.compareTo(a.saving));
 
-    // Initialize: each customer = own route (depot -> i -> depot)
     final routes = <List<int>>[];
-    final routeOf = List<int>.generate(n + 1, (i) => i - 1); // customer index -> route index
+    final routeOf = List<int>.generate(n + 1, (i) => i - 1);
     for (int i = 1; i <= n; i++) {
       routes.add([0, i, 0]);
     }
@@ -215,7 +304,6 @@ class VrpSolver {
       final routeJ = routes[rj];
       if (routeI.isEmpty || routeJ.isEmpty) continue;
 
-      // Check if i and j are at the edges of their routes
       final iAtEnd = routeI[routeI.length - 2] == sav.i;
       final iAtStart = routeI[1] == sav.i;
       final jAtEnd = routeJ[routeJ.length - 2] == sav.j;
@@ -225,17 +313,15 @@ class VrpSolver {
         continue;
       }
 
-      // Check capacity
       double loadI = 0, loadJ = 0;
       for (final idx in routeI) {
-        if (idx != 0) loadI += customers[idx - 1].demandKg;
+        if (idx != 0) loadI += demands[idx - 1];
       }
       for (final idx in routeJ) {
-        if (idx != 0) loadJ += customers[idx - 1].demandKg;
+        if (idx != 0) loadJ += demands[idx - 1];
       }
       if (loadI + loadJ > capacity) continue;
 
-      // Merge routes
       List<int> merged;
       if (iAtEnd && jAtStart) {
         merged = [...routeI.sublist(0, routeI.length - 1), ...routeJ.sublist(1)];
@@ -247,17 +333,12 @@ class VrpSolver {
         merged = [0, ...routeI.sublist(1, routeI.length - 1).reversed, ...routeJ.sublist(1)];
       }
 
-      // Check total distance
       double totalDist = 0;
-      double totalDur = 0;
       for (int k = 0; k < merged.length - 1; k++) {
         totalDist += dist[merged[k]][merged[k + 1]];
-        if (dur != null) totalDur += dur[merged[k]][merged[k + 1]];
       }
       if (totalDist > maxDistKm) continue;
-      if (dur != null && totalDur > maxDriveMin) continue;
 
-      // Apply merge
       routes[ri] = merged;
       routes[rj] = [];
       for (final idx in merged) {
@@ -268,22 +349,27 @@ class VrpSolver {
     return routes.where((r) => r.length > 2).toList();
   }
 
-  /// 2-opt local search
+  /// 2-opt local search (synchronous — matches reference implementation)
   static void _twoOpt(List<int> route, List<List<double>> dist) {
-    if (route.length < 4) return;
+    if (route.length <= 4) return;
+    double bestDist = _routeDist(route, dist);
     bool improved = true;
     while (improved) {
       improved = false;
       for (int i = 1; i < route.length - 2; i++) {
         for (int j = i + 1; j < route.length - 1; j++) {
-          final oldDist = dist[route[i - 1]][route[i]] + dist[route[j]][route[j + 1]];
-          final newDist = dist[route[i - 1]][route[j]] + dist[route[i]][route[j + 1]];
-          if (newDist < oldDist - 0.001) {
-            // Reverse segment i..j
-            final segment = route.sublist(i, j + 1).reversed.toList();
-            for (int k = 0; k < segment.length; k++) {
-              route[i + k] = segment[k];
+          // Reverse segment [i..j]
+          final candidate = List<int>.from(route);
+          final segment = candidate.sublist(i, j + 1).reversed.toList();
+          for (int k = 0; k < segment.length; k++) {
+            candidate[i + k] = segment[k];
+          }
+          final d = _routeDist(candidate, dist);
+          if (d < bestDist - 0.01) {
+            for (int k = 0; k < route.length; k++) {
+              route[k] = candidate[k];
             }
+            bestDist = d;
             improved = true;
           }
         }
@@ -291,8 +377,21 @@ class VrpSolver {
     }
   }
 
-  /// Inter-tour optimization: move customers between tours if beneficial
-  static void _interTourOpt(List<List<int>> routes, List<List<double>> dist, double capacity, List<Customer> customers) {
+  static double _routeDist(List<int> route, List<List<double>> dist) {
+    double d = 0;
+    for (int i = 1; i < route.length; i++) {
+      d += dist[route[i - 1]][route[i]];
+    }
+    return d;
+  }
+
+  /// Inter-tour optimization (synchronous)
+  static void _interTourOpt(
+    List<List<int>> routes,
+    List<List<double>> dist,
+    double capacity,
+    List<double> demands,
+  ) {
     double routeDist(List<int> r) {
       double d = 0;
       for (int i = 0; i < r.length - 1; i++) d += dist[r[i]][r[i + 1]];
@@ -302,7 +401,7 @@ class VrpSolver {
     double routeLoad(List<int> r) {
       double load = 0;
       for (final idx in r) {
-        if (idx != 0) load += customers[idx - 1].demandKg;
+        if (idx != 0) load += demands[idx - 1];
       }
       return load;
     }
@@ -319,11 +418,9 @@ class VrpSolver {
             final oldDistA = routeDist(routes[a]);
             final oldDistB = routeDist(routes[b]);
 
-            // Remove from A
             final newA = List<int>.from(routes[a])..removeAt(i);
             final newDistA = routeDist(newA);
 
-            // Try inserting at best position in B
             double bestDistB = double.infinity;
             int bestPos = -1;
             for (int j = 1; j < routes[b].length; j++) {
@@ -335,10 +432,10 @@ class VrpSolver {
               }
             }
 
-            final nodeDemand = customers[node - 1].demandKg;
+            final nodeDemand = demands[node - 1];
             if (loadB + nodeDemand > capacity) continue;
 
-            if (bestPos >= 0 && (newDistA + bestDistB) < (oldDistA + oldDistB) - 0.001) {
+            if (bestPos >= 0 && (newDistA + bestDistB) < (oldDistA + oldDistB) - 0.5) {
               routes[a] = newA;
               routes[b] = List<int>.from(routes[b])..insert(bestPos, node);
               anyImproved = true;
@@ -350,35 +447,132 @@ class VrpSolver {
       if (!anyImproved) break;
     }
 
-    // Remove empty routes
     routes.removeWhere((r) => r.length <= 2);
   }
 
-  /// Compute total duration of a route in minutes.
-  static double _routeDuration(
-    List<int> route,
-    List<List<double>> dist,
-    List<List<double>>? dur,
-    double avgSpeed,
+  // ═══════════════════════════════════════════════════════════
+  // Geo-Clustering
+  // ═══════════════════════════════════════════════════════════
+
+  static List<List<Customer>> _geoCluster(
+    List<Customer> customers,
+    double depotLat,
+    double depotLon,
+    int maxSize,
   ) {
-    if (dur != null) {
-      double total = 0;
-      for (int i = 0; i < route.length - 1; i++) {
-        total += dur[route[i]][route[i + 1]];
+    if (customers.length <= maxSize) return [customers];
+
+    final k = (customers.length / maxSize).ceil();
+
+    final avgR = customers.fold<double>(0, (s, c) =>
+        s + OsrmService.haversine(depotLat, depotLon, c.lat, c.lon)) / customers.length;
+
+    var centroids = List.generate(k, (i) {
+      final angle = (i / k) * pi * 2;
+      return _LatLon(
+        depotLat + sin(angle) * avgR / 111.0,
+        depotLon + cos(angle) * avgR / (111.0 * cos(depotLat * pi / 180)),
+      );
+    });
+
+    var assignments = List<int>.filled(customers.length, 0);
+    for (int iter = 0; iter < 20; iter++) {
+      bool changed = false;
+      for (int ci = 0; ci < customers.length; ci++) {
+        final c = customers[ci];
+        int bestK = 0;
+        double bestD = double.infinity;
+        for (int ki = 0; ki < k; ki++) {
+          final d = OsrmService.haversine(c.lat, c.lon, centroids[ki].lat, centroids[ki].lon);
+          if (d < bestD) {
+            bestD = d;
+            bestK = ki;
+          }
+        }
+        if (assignments[ci] != bestK) {
+          assignments[ci] = bestK;
+          changed = true;
+        }
       }
-      return total;
+      if (!changed) break;
+
+      centroids = List.generate(k, (ki) {
+        final members = <Customer>[];
+        for (int ci = 0; ci < customers.length; ci++) {
+          if (assignments[ci] == ki) members.add(customers[ci]);
+        }
+        if (members.isEmpty) return centroids[ki];
+        final avgLat = members.fold<double>(0, (s, c) => s + c.lat) / members.length;
+        final avgLon = members.fold<double>(0, (s, c) => s + c.lon) / members.length;
+        return _LatLon(avgLat, avgLon);
+      });
     }
-    // Haversine fallback: estimate from distance
-    double totalDist = 0;
-    for (int i = 0; i < route.length - 1; i++) {
-      totalDist += dist[route[i]][route[i + 1]];
+
+    final clusters = List.generate(k, (_) => <Customer>[]);
+    final indexed = <_IndexedCustomer>[];
+    for (int ci = 0; ci < customers.length; ci++) {
+      final ki = assignments[ci];
+      final d = OsrmService.haversine(
+        customers[ci].lat, customers[ci].lon,
+        centroids[ki].lat, centroids[ki].lon,
+      );
+      indexed.add(_IndexedCustomer(customers[ci], ki, d));
     }
-    return totalDist / avgSpeed * 60.0;
+    indexed.sort((a, b) => a.dist.compareTo(b.dist));
+
+    for (final ic in indexed) {
+      if (clusters[ic.clusterIdx].length < maxSize) {
+        clusters[ic.clusterIdx].add(ic.customer);
+      } else {
+        int bestK = -1;
+        double bestD = double.infinity;
+        for (int ki = 0; ki < k; ki++) {
+          if (clusters[ki].length >= maxSize) continue;
+          final d = OsrmService.haversine(
+            ic.customer.lat, ic.customer.lon,
+            centroids[ki].lat, centroids[ki].lon,
+          );
+          if (d < bestD) {
+            bestD = d;
+            bestK = ki;
+          }
+        }
+        if (bestK >= 0) {
+          clusters[bestK].add(ic.customer);
+        } else {
+          clusters[ic.clusterIdx].add(ic.customer);
+        }
+      }
+    }
+
+    return clusters.where((cl) => cl.isNotEmpty).toList();
   }
 }
+
+// ─── Helper classes ───
 
 class _Saving {
   final int i, j;
   final double saving;
   _Saving(this.i, this.j, this.saving);
+}
+
+class _LatLon {
+  final double lat, lon;
+  _LatLon(this.lat, this.lon);
+}
+
+class _IndexedCustomer {
+  final Customer customer;
+  final int clusterIdx;
+  final double dist;
+  _IndexedCustomer(this.customer, this.clusterIdx, this.dist);
+}
+
+class _SolvedTour {
+  final List<Customer> customers;
+  final double totalDistKm;
+  final double totalDurationMin;
+  final bool durationIsEstimate;
+  _SolvedTour({required this.customers, required this.totalDistKm, required this.totalDurationMin, required this.durationIsEstimate});
 }

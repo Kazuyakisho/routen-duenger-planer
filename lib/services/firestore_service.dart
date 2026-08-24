@@ -135,6 +135,17 @@ class FirestoreService {
     return Plan.fromFirestore(doc, tours);
   }
 
+  Future<List<Plan>> getPlans() async {
+    final snap = await _plansCol.orderBy('createdAt', descending: true).get();
+    final plans = <Plan>[];
+    for (final doc in snap.docs) {
+      final toursSnap = await doc.reference.collection('tours').get();
+      final tours = toursSnap.docs.map((t) => Tour.fromFirestore(t)).toList();
+      plans.add(Plan.fromFirestore(doc, tours));
+    }
+    return plans;
+  }
+
   Future<void> deletePlan(String planId) async {
     final toursSnap = await _plansCol.doc(planId).collection('tours').get();
     final batch = _db.batch();

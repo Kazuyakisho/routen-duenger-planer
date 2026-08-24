@@ -55,6 +55,9 @@ bin/
 **/ios/ServiceDefinitions.json
 **/ios/Runner/GeneratedPluginRegistrant.*
 
+# Firebase config (contains API keys)
+lib/firebase_options.dart
+
 # Misc
 .metadata
 pubspec.lock

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -10,16 +11,29 @@ import 'screens/auth_screen.dart';
 /// true = Firebase ist verfuegbar, false = Offline-Modus
 bool firebaseAvailable = false;
 
+bool get _isDesktop =>
+    defaultTargetPlatform == TargetPlatform.windows ||
+    defaultTargetPlatform == TargetPlatform.linux ||
+    defaultTargetPlatform == TargetPlatform.macOS;
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  try {
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
-    );
-    firebaseAvailable = true;
-  } catch (e) {
-    debugPrint('Firebase init fehlgeschlagen — Offline-Modus: $e');
+
+  // Firestore-Plugin crasht auf Desktop (non-platform-thread channel messages)
+  // → Desktop laeuft komplett im Offline-Modus mit lokaler Persistenz
+  if (!_isDesktop) {
+    try {
+      await Firebase.initializeApp(
+        options: DefaultFirebaseOptions.currentPlatform,
+      );
+      firebaseAvailable = true;
+    } catch (e) {
+      debugPrint('Firebase init fehlgeschlagen — Offline-Modus: $e');
+    }
+  } else {
+    debugPrint('Desktop erkannt — Offline-Modus (Firestore nicht unterstuetzt)');
   }
+
   runApp(const ProviderScope(child: DuengerPlanerApp()));
 }
 
